@@ -2,24 +2,24 @@
 ## Build
 ##
 
-FROM golang:1.25-buster AS build
+FROM golang:1.27-bookworm AS build
 
 WORKDIR /app
 
-COPY cmd cmd
-COPY pkg pkg
-COPY go.mod .
-COPY go.sum .
+COPY go.mod go.sum ./
 RUN go mod download
 
-RUN go build -o /air2hugo cmd/air2hugo/main.go
-RUN go build -o /dyngo cmd/dyngo/main.go 
+COPY cmd cmd
+COPY pkg pkg
+
+RUN go build -o /air2hugo ./cmd/air2hugo
+RUN go build -o /dyngo ./cmd/dyngo
 
 ##
 ## Deploy
 ##
 
-FROM gcr.io/distroless/base-debian10
+FROM gcr.io/distroless/base-debian12
 
 WORKDIR /
 
