@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -17,6 +18,9 @@ var (
 	JobIsrunningMu sync.Mutex
 )
 
+// hugoTimeout limits how long a single hugo run may take.
+const hugoTimeout = 15 * time.Minute
+
 // Cite: https://stackoverflow.com/a/52793706/71978
 
 func maybeStartJob(atc *airtableclient.AirClient) {
@@ -26,10 +30,21 @@ func maybeStartJob(atc *airtableclient.AirClient) {
 	JobIsrunningMu.Unlock()
 	if start {
 		go func() {
+			// Always clear the flag, even if theJob panics. Otherwise a single
+			// failure leaves jobIsRunning=true forever and no build ever runs again.
+			defer func() {
+				JobIsrunningMu.Lock()
+				jobIsRunning = false
+				JobIsrunningMu.Unlock()
+			}()
+			// A panic in a goroutine would kill the whole server
+			// (echo's Recover middleware only protects request handlers).
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("JOB PANIC: %v", r)
+				}
+			}()
 			theJob("public/buildlog.txt", atc)
-			JobIsrunningMu.Lock()
-			jobIsRunning = false
-			JobIsrunningMu.Unlock()
 		}()
 	} else {
 		if debugFlag {
@@ -59,6 +74,9 @@ func theJob(filename string, atc *airtableclient.AirClient) {
 	}
 	defer f.Close()
 	log.SetOutput(f)
+	// Point the logger back at stderr before f is closed (defers run LIFO),
+	// so later log calls don't write to a closed file.
+	defer log.SetOutput(os.Stderr)
 	fmt.Fprintln(f)
 	fmt.Fprintln(f)
 	fmt.Fprintln(f)
@@ -80,14 +98,17 @@ func theJob(filename string, atc *airtableclient.AirClient) {
 	}
 
 	log.Printf("HUGO: Generating website")
-	cmd := exec.Command("hugo", "--noTimes")
+	ctx, cancel := context.WithTimeout(context.Background(), hugoTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "hugo", "--noTimes")
 	// --noTimes is required because DigitalOcean
 	cmd.Stdout = f
 	cmd.Stderr = f
 
 	err = cmd.Start()
 	if err != nil {
-		panic(err)
+		log.Printf("hugo could not start: %v", err)
+		return
 	}
 	if err := cmd.Wait(); err != nil {
 		log.Printf("hugo failed: %v", err)

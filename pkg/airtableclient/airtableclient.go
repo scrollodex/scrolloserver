@@ -2,6 +2,8 @@ package airtableclient
 
 import (
 	"fmt"
+	"net/http"
+	"time"
 
 	"github.com/mehanizm/airtable" // https://pkg.go.dev/github.com/mehanizm/airtable#section-readme
 )
@@ -20,6 +22,9 @@ func New(apikey, baseid string) *AirClient {
 		baseid: baseid,
 	}
 	r.client = airtable.NewClient(r.apikey)
+	// The library defaults to http.DefaultClient, which has no timeout.
+	// A stalled connection would block the caller forever.
+	r.client.SetCustomClient(&http.Client{Timeout: 2 * time.Minute})
 	return &r
 }
 
