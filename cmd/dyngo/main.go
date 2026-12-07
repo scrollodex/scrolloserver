@@ -23,6 +23,9 @@ var debugFlag bool
 
 func main() {
 	flag.BoolVar(&debugFlag, "debug", false, "Output debug info")
+	flag.Parse()
+
+	startDiagnostics()
 
 	atc := airtableclient.New(
 		os.Getenv("AIRTABLE_APIKEY"),
