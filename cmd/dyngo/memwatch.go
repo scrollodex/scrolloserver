@@ -12,9 +12,20 @@ package main
 //     periodically (fast while a build runs) and whenever the OOM counters change;
 //   - any termination signal dyngo receives (e.g. SIGTERM from the platform);
 //   - Go runtime memory stats for dyngo itself.
+//
+// The DYNGO_DIAG environment variable controls how much is logged:
+//   - "on": everything above.
+//   - "quiet" (or unset): only the rare lines (START, JOB, MEM EVENTS
+//     CHANGED, SIGNAL); no periodic MEM/PROCS samples.
+//   - "off": nothing.
+//
+// Note: on DigitalOcean App Platform the container sees cgroup v1 with no
+// memory limit (max=2^63), no peak, and no OOM counters, so the "cgroup:"
+// figures there are not meaningful. START logs what is actually exposed.
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -28,6 +39,21 @@ import (
 )
 
 var diagLog = log.New(os.Stderr, "DIAG ", log.LstdFlags|log.Lmicroseconds|log.LUTC)
+
+// diagMode is "on", "quiet" or "off"; see DYNGO_DIAG above.
+var diagMode = parseDiagMode(os.Getenv("DYNGO_DIAG"))
+
+func parseDiagMode(s string) string {
+	switch m := strings.ToLower(strings.TrimSpace(s)); m {
+	case "", "quiet":
+		return "quiet"
+	case "on", "off":
+		return m
+	default:
+		fmt.Fprintf(os.Stderr, "DIAG unknown DYNGO_DIAG=%q, using \"quiet\"\n", s)
+		return "quiet"
+	}
+}
 
 // buildActive is set while theJob runs so the watcher samples more often.
 var buildActive atomic.Bool
@@ -121,12 +147,38 @@ func processList() string {
 	return strings.Join(parts, " ")
 }
 
+// cgroupListing names the files under /sys/fs/cgroup (and its memory/
+// subdirectory, for cgroup v1), to learn what a platform actually exposes.
+func cgroupListing() string {
+	var parts []string
+	for _, dir := range []string{"/sys/fs/cgroup", "/sys/fs/cgroup/memory"} {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			parts = append(parts, fmt.Sprintf("%s: %v", dir, err))
+			continue
+		}
+		names := make([]string, len(ents))
+		for i, e := range ents {
+			names[i] = e.Name()
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", dir, strings.Join(names, " ")))
+	}
+	return strings.Join(parts, " | ")
+}
+
 // startDiagnostics logs the environment once, then watches memory and signals.
 func startDiagnostics() {
-	diagLog.Printf("START pid=%d ppid=%d go=%s numcpu=%d GOMAXPROCS=%d",
-		os.Getpid(), os.Getppid(), runtime.Version(), runtime.NumCPU(), runtime.GOMAXPROCS(0))
+	if diagMode == "off" {
+		// Also silences the JOB lines that jobber.go logs via diagLog.
+		diagLog.SetOutput(io.Discard)
+		return
+	}
+	diagLog.Printf("START DYNGO_DIAG=%s pid=%d ppid=%d go=%s numcpu=%d GOMAXPROCS=%d",
+		diagMode, os.Getpid(), os.Getppid(), runtime.Version(), runtime.NumCPU(), runtime.GOMAXPROCS(0))
 	diagLog.Printf("START %s", memSnapshot())
 	diagLog.Printf("START procs: %s", processList())
+	diagLog.Printf("START /proc/self/cgroup: %s", strings.Join(strings.Fields(readTrim("/proc/self/cgroup")), " "))
+	diagLog.Printf("START cgroupfs: %s", cgroupListing())
 
 	go watchMemory()
 	go watchSignals()
@@ -137,7 +189,7 @@ func watchMemory() {
 	lastLog := time.Time{}
 	for {
 		// Sample often during a build so we catch the climb before a kill.
-		if buildActive.Load() {
+		if buildActive.Load() && diagMode == "on" {
 			time.Sleep(2 * time.Second)
 		} else {
 			time.Sleep(15 * time.Second)
@@ -150,8 +202,10 @@ func watchMemory() {
 			diagLog.Printf("MEM EVENTS CHANGED: was [%s] now [%s]", lastEvents, ev)
 			lastEvents = ev
 		}
-		// While building: every sample. Idle: every 5 minutes.
-		if active || changed || time.Since(lastLog) >= 5*time.Minute {
+		// While building: every sample. Idle: every 5 minutes. In quiet
+		// mode, only when the OOM counters change.
+		periodic := diagMode == "on" && (active || time.Since(lastLog) >= 5*time.Minute)
+		if changed || periodic {
 			diagLog.Printf("MEM %s", memSnapshot())
 			if active || changed {
 				diagLog.Printf("PROCS %s", processList())
